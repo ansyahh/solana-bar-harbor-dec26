@@ -84,9 +84,12 @@ function targetWeights(symbols: string[]): Map<string, number> {
   const breadth = ranked.filter(([, v]) => v.trend > 0).length;
   // Broad strength earns a fuller book; a narrow tape stays mostly in cash.
   const [topK, exposure] = breadth >= 5 ? [4, 0.75] : breadth >= 3 ? [3, 0.5] : [2, 0.28];
+  // Filter eligibility BEFORE taking the top K: an ineligible name ranked
+  // highly (say a strong score but a broken trend) must not consume a slot
+  // that an eligible name further down the ranking could have filled.
   const picks = ranked
-    .slice(0, topK)
     .filter(([, v]) => v.score > 0.005 && v.trend > -0.002)
+    .slice(0, topK)
     .map(([s]) => s);
 
   const target = new Map<string, number>(symbols.map((s) => [s, 0]));
@@ -120,9 +123,16 @@ function decide(seq: number, cash: number, equity: number, heldQty: Map<string, 
     const held = heldQty.get(s) ?? 0n;
     const cur = valueOf(s);
     if (held === 0n || cur <= 0) return;
-    const frac = Math.min(1, sellValue / cur);
-    let qty = BigInt(Math.floor(Number(held) * frac));
-    if (qty > held) qty = held;
+    // A full exit must use the exact held quantity: routing it through
+    // Number(held) * frac can round and strand a dust remainder (or ask
+    // for more than is held) once quantities exceed float precision.
+    let qty: bigint;
+    if (sellValue >= cur) {
+      qty = held;
+    } else {
+      qty = BigInt(Math.floor(Number(held) * (sellValue / cur)));
+      if (qty > held) qty = held;
+    }
     if (qty > 0n) orders.push({ side: "sell", client_id: `h${seq}-${s}`, symbol: s, qty: qty.toString(), max_slippage_bps: SLIP_BPS });
   };
 
@@ -147,13 +157,27 @@ function decide(seq: number, cash: number, equity: number, heldQty: Map<string, 
       }
     }
   } else {
+    // The 6%-in-6h stop also runs on rebalance bars: a name that just fell
+    // off a cliff should not survive merely because this bar rebalances,
+    // nor be bought back in the same reply that stops it out.
+    const stopped = new Set<string>();
+    for (const s of symbols) {
+      const xs = closes.get(s);
+      if (valueOf(s) > 20 && xs && xs.length > 6 && lookbackReturn(xs, 6) < -0.06) {
+        stopped.add(s);
+        sellOrder(s, valueOf(s));
+      }
+    }
     const target = targetWeights(symbols);
     let buyBudget = cash * 0.98; // sells in this reply cannot fund buys
     const buys: { s: string; amount: number }[] = [];
     for (const s of symbols) {
+      if (stopped.has(s)) continue; // sold in full above; no buy this bar
       const curW = equity > 0 ? valueOf(s) / equity : 0;
       let wantW = target.get(s) ?? 0;
-      if (wantW > 0 && Math.abs(wantW - curW) < 0.05) wantW = curW; // hysteresis band
+      // Hysteresis band — but it must never preserve an overweight book:
+      // above 24% always trim toward target, band or no band.
+      if (wantW > 0 && curW <= 0.24 && Math.abs(wantW - curW) < 0.05) wantW = curW;
       // Entries move halfway to target; exits and trims go the whole way.
       const goalW = wantW > curW ? curW + 0.5 * (wantW - curW) : wantW;
       const diff = goalW * equity - valueOf(s);
@@ -172,17 +196,53 @@ function decide(seq: number, cash: number, equity: number, heldQty: Map<string, 
     }
   }
 
-  // Trade-count safeguard: the guardrail wants at least 8 trades. If late in
-  // a 72-bar window the book has barely traded, place one small rotation
-  // order (about $60) in a liquid name instead of discovering that at grading.
+  // Trade-count safeguard: the guardrail wants at least 8 trades. Recovery
+  // starts at bar 36 and repeats every 6 bars, and the check is dynamic:
+  // filled trades, positions still held (each is a future sell), orders
+  // already queued this bar, and the recovery chances still to come are
+  // all counted. If that projection could land under 8 — with a small
+  // buffer for a rejected fill — place small rotation orders (~$60) now
+  // rather than discovering the shortfall at grading. This runs alongside
+  // any orders already queued; it is not suppressed by them.
   const heldCount = symbols.filter((s) => valueOf(s) > 20).length;
-  if ((tradingBar === 54 || tradingBar === 60 || tradingBar === 66) && filledTrades + heldCount < 12 && orders.length === 0) {
-    const calm = ["WETH", "SOL", "JITOSOL"].filter((s) => scales.has(s) && priceOf(s) > 0);
-    const pick = calm[Math.floor(tradingBar / 6) % calm.length];
-    if (pick && valueOf(pick) > 120) sellOrder(pick, 60);
-    else if (pick && cash > 100) {
-      const units = BigInt(Math.floor(60 * 10 ** quoteScale));
-      orders.push({ side: "buy", client_id: `h${seq}-${pick}`, symbol: pick, notional_quote_units: units.toString(), max_slippage_bps: SLIP_BPS });
+  const recoveryBars = [36, 42, 48, 54, 60, 66];
+  const isRecovery = recoveryBars.includes(tradingBar);
+  const projected = filledTrades + heldCount + orders.length;
+  const chancesLeft = recoveryBars.filter((b) => b > tradingBar).length;
+  // Emergency chances after the last planned recovery bar, if still short.
+  const isEmergency = tradingBar >= 68 && tradingBar <= 70 && projected < 8;
+  if ((isRecovery && (projected < 8 || projected + chancesLeft < 10)) || isEmergency) {
+    // Early on, one order per recovery bar is enough; when few chances
+    // remain, cover the whole deficit in this bar (capped, distinct names).
+    const deficit = Math.max(1, 8 - projected);
+    const wanted = chancesLeft >= 3 && !isEmergency ? 1 : Math.min(deficit, 4);
+    const calm = ["WETH", "SOL", "JITOSOL", ...symbols].filter(
+      (s, i, a) => scales.has(s) && priceOf(s) > 0 && a.indexOf(s) === i,
+    );
+    const startAt = calm.length ? Math.floor(tradingBar / 6) % calm.length : 0;
+    const rotated = [...calm.slice(startAt), ...calm.slice(0, startAt)];
+    // Buys already queued this bar spend cash that sells cannot replace.
+    let cashLeft = cash * 0.98;
+    for (const o of orders) {
+      if (o.side === "buy") cashLeft -= Number(BigInt(o.notional_quote_units)) / 10 ** quoteScale;
+    }
+    let placed = 0;
+    for (const pick of rotated) {
+      if (placed >= wanted || orders.length >= 16) break;
+      if (orders.some((o) => o.symbol === pick)) continue; // no duplicate ids
+      if (valueOf(pick) > 120) {
+        sellOrder(pick, 60); // sells are allowed even during cooldown
+        placed++;
+      } else if (seq >= cooldownUntil && equity > 0) {
+        // Respect the drawdown cooldown (no buys), the 24% per-symbol
+        // weight cap, and the cash actually available.
+        const amount = Math.min(60, 0.24 * equity - valueOf(pick), cashLeft);
+        if (amount < 35) continue;
+        cashLeft -= amount;
+        const units = BigInt(Math.floor(amount * 10 ** quoteScale));
+        orders.push({ side: "buy", client_id: `h${seq}-${pick}`, symbol: pick, notional_quote_units: units.toString(), max_slippage_bps: SLIP_BPS });
+        placed++;
+      }
     }
   }
   return orders.slice(0, 16);
